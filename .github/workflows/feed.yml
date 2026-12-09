@@ -23,12 +23,14 @@ jobs:
 
       - name: Собрать фид
         run: python3 build_feed.py
+        env:
+          KASPI_TOKEN: ${{ secrets.KASPI_TOKEN }}
 
       - name: Сохранить фид
         run: |
           git config user.name "kaspi-feed-bot"
           git config user.email "kaspi-feed-bot@users.noreply.github.com"
-          git add kaspi_feed.xml
+          git add kaspi_feed.xml pp7_sold.csv 2>/dev/null || git add kaspi_feed.xml
           git diff --cached --quiet && exit 0
           git commit -m "Обновление фида $(TZ=Asia/Almaty date '+%Y-%m-%d %H:%M')"
           git pull --rebase
