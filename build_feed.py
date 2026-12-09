@@ -4,15 +4,19 @@
 
   * цены и названия — файл prices.csv в этом репозитории (Code, Name, Price)
   * остатки PP12    — фид поставщика Asbis (sku = Code, без учёта регистра)
-  * остатки PP7     — мой склад, Google-таблица «Belkin kz — остатки PP7» (Code, Name, Qty)
+  * остатки PP7     — мой склад: Google-таблица «Belkin kz — остатки PP7» (Code, Name, Qty)
+                      минус заказы Kaspi со склада PP7, созданные после «Даты пересчёта» из таблицы
 
-Если Google-таблица недоступна, остатки PP7 берутся из прошлого фида (не обнуляются).
+Если таблица или API Kaspi недоступны, остатки PP7 берутся из прошлого фида (не обнуляются).
+Токен API Kaspi — секрет KASPI_TOKEN в настройках репозитория.
 
 Если фид Asbis недоступен или подозрительно мал, скрипт падает и старый фид остаётся на месте.
 Только стандартная библиотека Python.
 """
 import csv
 import datetime as dt
+import json
+import urllib.parse
 import os
 import re
 import sys
@@ -33,6 +37,13 @@ MY_STOCK_URL = os.environ.get(
 COMPANY = "Belkin kz"
 MERCHANT_ID = "30487443"
 BRAND = "Belkin"
+KASPI_TOKEN = os.environ.get("KASPI_TOKEN", "").strip()
+KASPI_API = "https://kaspi.kz/shop/api/v2"
+SOLD_FILE = os.environ.get("SOLD_FILE", "pp7_sold.csv")
+NOT_SOLD = {"CANCELLED", "RETURNED"}   # эти заказы не уменьшают остаток
+ORDER_STATES = ["NEW", "SIGN_REQUIRED", "PICKUP", "DELIVERY", "KASPI_DELIVERY", "ARCHIVE"]
+MAX_DAYS_BACK = 120
+
 STORE = "PP12"     # склад Asbis
 MY_STORE = "PP7"   # мой склад
 MIN_PRICE_ROWS = 10
@@ -96,26 +107,138 @@ def read_asbis():
     return stock
 
 
+def parse_date(v):
+    s = str(v or "").strip()
+    for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return dt.datetime.strptime(s, fmt).replace(tzinfo=ALMATY)
+        except ValueError:
+            pass
+    return None
+
+
+def read_sheet():
+    text = fetch(MY_STOCK_URL, "Google-таблицу PP7").decode("utf-8-sig")
+    rows = list(csv.DictReader(text.splitlines()))
+    if not rows or "Code" not in rows[0] or "Qty" not in rows[0]:
+        raise RuntimeError("в таблице нет колонок Code и Qty (доступ по ссылке закрыт?)")
+    stock = {}
+    for r in rows:
+        code = norm(r.get("Code"))
+        qty = to_int(r.get("Qty")) or 0
+        if code and qty > 0:
+            stock[code] = stock.get(code, 0) + qty
+    since = parse_date(rows[0].get("Дата пересчёта"))
+    return stock, since
+
+
+def kaspi_get(path, params=None):
+    url = KASPI_API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={
+        "X-Auth-Token": KASPI_TOKEN,
+        "Content-Type": "application/vnd.api+json",
+        "Accept": "application/vnd.api+json",
+        "User-Agent": "belkin-kaspi-feed",
+    })
+    last = None
+    for i in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception as e:
+            last = e
+        time.sleep(2 * (i + 1))
+    raise RuntimeError(f"API Kaspi не ответил ({path}): {last}")
+
+
+def entry_code(entry):
+    """Артикул продавца в позиции заказа."""
+    offer = (entry.get("attributes") or {}).get("offer") or {}
+    if offer.get("code"):
+        return offer["code"]
+    # запасной путь: товар позиции -> товар продавца
+    prod = kaspi_get(f"/orderentries/{entry['id']}/product").get("data") or {}
+    if prod.get("id"):
+        mp = kaspi_get(f"/masterproducts/{prod['id']}/merchantProduct").get("data") or {}
+        return (mp.get("attributes") or {}).get("code", "")
+    return ""
+
+
+def sold_from_pp7(since):
+    """Сколько штук каждого артикула ушло в заказах со склада PP7 после даты since."""
+    point = f"{MERCHANT_ID}_{MY_STORE}"
+    now = dt.datetime.now(ALMATY)
+    since = max(since, now - dt.timedelta(days=MAX_DAYS_BACK))
+    sold, orders, seen = {}, [], set()
+    start = since
+    while start < now:
+        end = min(start + dt.timedelta(days=14), now)
+        for state in ORDER_STATES:
+            page = 0
+            while True:
+                data = kaspi_get("/orders", {
+                    "page[number]": page, "page[size]": 100,
+                    "filter[orders][state]": state,
+                    "filter[orders][creationDate][$ge]": int(start.timestamp() * 1000),
+                    "filter[orders][creationDate][$le]": int(end.timestamp() * 1000),
+                })
+                batch = data.get("data") or []
+                for o in batch:
+                    a = o.get("attributes") or {}
+                    if o["id"] in seen or a.get("pickupPointId") != point or a.get("status") in NOT_SOLD:
+                        continue
+                    seen.add(o["id"])
+                    for e in kaspi_get(f"/orders/{o['id']}/entries").get("data") or []:
+                        code = norm(entry_code(e))
+                        qty = int((e.get("attributes") or {}).get("quantity") or 0)
+                        if code and qty:
+                            sold[code] = sold.get(code, 0) + qty
+                            orders.append((a.get("code", ""), a.get("status", ""), code, qty,
+                                           dt.datetime.fromtimestamp(a.get("creationDate", 0) / 1000, ALMATY)
+                                           .strftime("%Y-%m-%d %H:%M")))
+                if len(batch) < 100:
+                    break
+                page += 1
+        start = end
+    return sold, orders
+
+
 def read_my_stock(items):
-    """Остатки моего склада из Google-таблицы. При сбое — остатки из прошлого фида."""
+    """Остаток PP7 = таблица − заказы Kaspi с PP7 после даты пересчёта. При сбое — прошлый фид."""
     try:
-        text = fetch(MY_STOCK_URL, "Google-таблицу PP7").decode("utf-8-sig")
-        rows = list(csv.DictReader(text.splitlines()))
-        if not rows or "Code" not in rows[0] or "Qty" not in rows[0]:
-            raise RuntimeError("в таблице нет колонок Code и Qty (доступ по ссылке закрыт?)")
-        stock = {}
-        for r in rows:
-            code = norm(r.get("Code"))
-            qty = to_int(r.get("Qty")) or 0
-            if code and qty > 0:
-                stock[code] = stock.get(code, 0) + qty
-        unknown = [c for c in stock if c not in items]
-        if unknown:
-            print(f"В таблице {MY_STORE} есть артикулы, которых нет в prices.csv (пропущены):", ", ".join(unknown))
-        return stock
+        stock, since = read_sheet()
     except Exception as e:
         print(f"ВНИМАНИЕ: не удалось прочитать таблицу {MY_STORE} ({e}); остатки {MY_STORE} взяты из прошлого фида.")
         return previous_stock(MY_STORE)
+    unknown = [c for c in stock if c not in items]
+    if unknown:
+        print(f"В таблице {MY_STORE} есть артикулы, которых нет в prices.csv (пропущены):", ", ".join(unknown))
+    if not since:
+        print(f"В таблице не заполнена «Дата пересчёта»: заказы не вычитаются, {MY_STORE} = таблица.")
+        return stock
+    if not KASPI_TOKEN:
+        print(f"ВНИМАНИЕ: нет секрета KASPI_TOKEN; остатки {MY_STORE} взяты из прошлого фида.")
+        return previous_stock(MY_STORE)
+    try:
+        sold, orders = sold_from_pp7(since)
+    except Exception as e:
+        print(f"ВНИМАНИЕ: {e}; остатки {MY_STORE} взяты из прошлого фида.")
+        return previous_stock(MY_STORE)
+    with open(SOLD_FILE, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Заказ", "Статус", "Code", "Кол-во", "Создан"])
+        w.writerows(sorted(orders, key=lambda r: r[4]))
+    print(f"Заказов с {MY_STORE} после {since:%d.%m.%Y %H:%M}: {len({o[0] for o in orders})}, "
+          f"штук: {sum(sold.values())}")
+    result = {}
+    for code in set(stock) | set(sold):
+        left = stock.get(code, 0) - sold.get(code, 0)
+        if left < 0:
+            print(f"  {code}: продано больше, чем было в таблице ({stock.get(code, 0)} − {sold[code]}), ставлю 0")
+        if left > 0:
+            result[code] = left
+    return result
 
 
 def previous_stock(store):
