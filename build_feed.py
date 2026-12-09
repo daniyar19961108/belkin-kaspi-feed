@@ -4,6 +4,9 @@
 
   * цены и названия — файл prices.csv в этом репозитории (Code, Name, Price)
   * остатки PP12    — фид поставщика Asbis (sku = Code, без учёта регистра)
+  * остатки PP7     — мой склад, Google-таблица «Belkin kz — остатки PP7» (Code, Name, Qty)
+
+Если Google-таблица недоступна, остатки PP7 берутся из прошлого фида (не обнуляются).
 
 Если фид Asbis недоступен или подозрительно мал, скрипт падает и старый фид остаётся на месте.
 Только стандартная библиотека Python.
@@ -21,11 +24,17 @@ from xml.sax.saxutils import escape, quoteattr
 PRICES_FILE = os.environ.get("PRICES_FILE", "prices.csv")
 ASBIS_URL = os.environ.get("ASBIS_URL", "https://wsptech.mktx.io/storage/feeds/asbis.xml")
 OUTPUT_FILE = os.environ.get("OUTPUT_FILE", "kaspi_feed.xml")
+MY_STOCK_URL = os.environ.get(
+    "MY_STOCK_URL",
+    "https://docs.google.com/spreadsheets/d/1SRWGCgYMA5DEEtSWIV9AUhwUhXx4MKxlraWf2X2F7vE"
+    "/export?format=csv&gid=1152302557",
+)
 
 COMPANY = "Belkin kz"
 MERCHANT_ID = "30487443"
 BRAND = "Belkin"
-STORE = "PP12"
+STORE = "PP12"     # склад Asbis
+MY_STORE = "PP7"   # мой склад
 MIN_PRICE_ROWS = 10
 MIN_SUPPLIER_OFFERS = int(os.environ.get("MIN_SUPPLIER_OFFERS", "1000"))
 ALMATY = dt.timezone(dt.timedelta(hours=5))
@@ -87,13 +96,49 @@ def read_asbis():
     return stock
 
 
-def availability(qty):
+def read_my_stock(items):
+    """Остатки моего склада из Google-таблицы. При сбое — остатки из прошлого фида."""
+    try:
+        text = fetch(MY_STOCK_URL, "Google-таблицу PP7").decode("utf-8-sig")
+        rows = list(csv.DictReader(text.splitlines()))
+        if not rows or "Code" not in rows[0] or "Qty" not in rows[0]:
+            raise RuntimeError("в таблице нет колонок Code и Qty (доступ по ссылке закрыт?)")
+        stock = {}
+        for r in rows:
+            code = norm(r.get("Code"))
+            qty = to_int(r.get("Qty")) or 0
+            if code and qty > 0:
+                stock[code] = stock.get(code, 0) + qty
+        unknown = [c for c in stock if c not in items]
+        if unknown:
+            print(f"В таблице {MY_STORE} есть артикулы, которых нет в prices.csv (пропущены):", ", ".join(unknown))
+        return stock
+    except Exception as e:
+        print(f"ВНИМАНИЕ: не удалось прочитать таблицу {MY_STORE} ({e}); остатки {MY_STORE} взяты из прошлого фида.")
+        return previous_stock(MY_STORE)
+
+
+def previous_stock(store):
+    stock = {}
+    if not os.path.exists(OUTPUT_FILE):
+        return stock
+    root = ET.parse(OUTPUT_FILE).getroot()
+    for offer in root.iter():
+        if not offer.tag.endswith("offer"):
+            continue
+        for a in offer.iter():
+            if a.tag.endswith("availability") and a.get("storeId") == store and a.get("available") == "yes":
+                stock[norm(offer.get("sku"))] = to_int(a.get("stockCount")) or 1
+    return stock
+
+
+def availability(store, qty):
     if qty > 0:
-        return f'<availability available="yes" storeId="{STORE}" stockCount="{qty}"/>'
-    return f'<availability available="no" storeId="{STORE}"/>'
+        return f'<availability available="yes" storeId="{store}" stockCount="{qty}"/>'
+    return f'<availability available="no" storeId="{store}"/>'
 
 
-def build(items, stock):
+def build(items, stock, my_stock):
     now = dt.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M")
     out = [
         '<?xml version="1.0" encoding="utf-8"?>',
@@ -110,7 +155,8 @@ def build(items, stock):
             f"      <model>{escape(it['name'])}</model>",
             f"      <brand>{BRAND}</brand>",
             "      <availabilities>",
-            "        " + availability(stock.get(code, 0)),
+            "        " + availability(STORE, stock.get(code, 0)),
+            "        " + availability(MY_STORE, my_stock.get(code, 0)),
             "      </availabilities>",
             f"      <price>{it['price']}</price>",
             "    </offer>",
@@ -122,15 +168,17 @@ def build(items, stock):
 def main():
     items = read_prices()
     stock = read_asbis()
-    xml = build(items, stock)
+    my_stock = read_my_stock(items)
+    xml = build(items, stock, my_stock)
     ET.fromstring(xml.encode("utf-8"))  # проверка валидности до записи
     tmp = OUTPUT_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(xml)
     os.replace(tmp, OUTPUT_FILE)
-    in_stock = sum(1 for c in items if stock.get(c, 0) > 0)
+    in_stock = sum(1 for c in items if stock.get(c, 0) > 0 or my_stock.get(c, 0) > 0)
+    mine = sum(1 for c in items if my_stock.get(c, 0) > 0)
     missing = [c for c in items if c not in stock]
-    print(f"Товаров: {len(items)}, в наличии: {in_stock}")
+    print(f"Товаров: {len(items)}, в наличии: {in_stock} (на {MY_STORE}: {mine})")
     if missing:
         print("Нет в фиде Asbis:", ", ".join(missing))
 
